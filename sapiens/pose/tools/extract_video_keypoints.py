@@ -35,6 +35,16 @@ POSE_ROOT = Path(__file__).resolve().parents[1]
 MODELS = ("0.4b", "0.8b", "1b", "5b")
 NUM_KEYPOINTS = 308
 FORMAT_VERSION = 1
+# Speed options. All off by default, as in tools/vis/vis_pose.py (everything in fp32);
+# --optimized turns them all on.
+OPTIMIZATIONS = (
+    "bf16",
+    "bf16_weights",
+    "compile",
+    "fixed_rope",
+    "head_fp16",
+    "detector_fp16",
+)
 PERSON_LABEL = 1  # COCO "person" in DETR
 MIN_FPS, MAX_FPS = 1.0, 240.0  # anything outside is a bogus header (e.g. 1000)
 TRACK_IOU = 0.3
@@ -300,10 +310,16 @@ def save_keypoints(out_dir, video_id, fmt, xy, scores, keep, meta, bbox=None):
 class PersonDetector:
     """Batched version of the DETR person detector used by tools/vis/vis_pose.py."""
 
-    def __init__(self, ckpt_dir, device, bbox_thr=0.3, nms_thr=0.3):
+    def __init__(self, ckpt_dir, device, bbox_thr=0.3, nms_thr=0.3, fp16=False):
         self.proc = DetrImageProcessor.from_pretrained(ckpt_dir)
         self.model = DetrForObjectDetection.from_pretrained(ckpt_dir).eval().to(device)
         self.device, self.bbox_thr, self.nms_thr = device, bbox_thr, nms_thr
+        if fp16:
+            # Half of the time goes to the encoder in fp32. With only this part in
+            # fp16 the boxes move < 0.5 px; with the whole model, up to 2 px.
+            self.model.to(memory_format=torch.channels_last)
+            encoder = self.model.model.encoder
+            encoder.forward = torch.autocast("cuda", torch.float16)(encoder.forward)
 
     @torch.inference_mode()
     def __call__(self, frames):
@@ -406,6 +422,23 @@ def decode_udp_heatmaps(heatmaps, codec):
     return kpts.view(B, K, 2), scores.view(B, K)
 
 
+class FixedRope(torch.nn.Module):
+    """Rotary position embedding of the patch grid, precomputed for the input size.
+
+    It does not depend on the image. Its values are rounded to bf16 step by step;
+    torch.compile fuses those steps and rounds differently from training, which
+    shifts the keypoints slightly (about 0.1 px).
+    """
+
+    def __init__(self, sincos):
+        super().__init__()
+        self.sincos = sincos
+
+    def forward(self, *, H, W):
+        assert self.sincos[0].shape[0] == H * W
+        return self.sincos
+
+
 class PoseEstimator:
     def __init__(
         self,
@@ -413,8 +446,11 @@ class PoseEstimator:
         checkpoint,
         device,
         flip_test=None,
-        fp32=False,
+        bf16=False,
         compile_size=0,
+        fixed_rope=False,
+        head_fp16=False,
+        bf16_weights=False,
     ):
         self.model = init_model(str(config), str(checkpoint), device=device)
         cfg = self.model.cfg
@@ -430,10 +466,21 @@ class PoseEstimator:
             t.padding for t in self.model.pipeline.transforms if hasattr(t, "padding")
         )
         self.model.data_preprocessor.to(device)
-        self.device, self.fp32 = device, fp32
+        self.device, self.bf16, self.head_fp16 = device, bf16, head_fp16
+        backbone = self.model.backbone
+        if fixed_rope:
+            W, H = (size // backbone.patch_size for size in self.codec.input_size)
+            with torch.no_grad():
+                backbone.rope_embed = FixedRope(backbone.rope_embed(H=H, W=W))
+        if bf16_weights:  # same result as autocast, without casting on every batch
+            for module in backbone.modules():
+                if isinstance(module, torch.nn.Linear):
+                    module.to(torch.bfloat16)
+        if head_fp16:
+            self.model.decode_head.to(memory_format=torch.channels_last)
         self.compile_size = compile_size  # fixed batch size when compiling, else 0
         if compile_size:
-            self.model.backbone.compile()
+            backbone.compile()
         self.flip_test = cfg.val_cfg["flip_test"] if flip_test is None else flip_test
 
     def crop(self, frame, box):
@@ -447,11 +494,14 @@ class PoseEstimator:
         return data["inputs"], center, scale
 
     def _heatmaps(self, x):
-        # The backbone runs in bf16, as in training. The head stays in fp32 because
-        # bf16 heatmaps are too coarse for sub-pixel decoding.
-        with torch.autocast("cuda", torch.bfloat16, enabled=not self.fp32):
+        # The head never runs in bf16: too coarse for sub-pixel decoding
+        with torch.autocast("cuda", torch.bfloat16, enabled=self.bf16):
             feats = self.model.backbone(x)[0]
-        return self.model.decode_head(feats.float())
+        feats = feats.float()
+        if self.head_fp16:
+            feats = feats.contiguous(memory_format=torch.channels_last)
+        with torch.autocast("cuda", torch.float16, enabled=self.head_fp16):
+            return self.model.decode_head(feats).float()
 
     @torch.inference_mode()
     def __call__(self, crops):
@@ -576,6 +626,7 @@ def process_video(path, args, detector, pose, pool, dataset_fps):
         "format_version": FORMAT_VERSION,
         "fps_source": fps_source,
         "flip_test": bool(pose.flip_test),
+        "optimizations": [name for name in OPTIMIZATIONS if getattr(args, name)],
         "det_interval": args.det_interval,
         "source_path": str(path),
     }
@@ -650,13 +701,25 @@ def parse_args():
         action=argparse.BooleanOptionalAction,
         help="average with the mirrored image (default: as in the model config)",
     )
-    p.add_argument("--fp32", action="store_true", help="disable bf16 in the backbone")
     p.add_argument(
-        "--compile",
+        "--optimized",
         action="store_true",
-        help="torch.compile the backbone: slow start, faster on long runs",
+        help="turn on all the options of the 'optimizations' group; one can still be "
+        "excluded, e.g. --optimized --no-detector-fp16",
     )
-    p.add_argument("--batch-size", type=int, default=16, help="pose batch size")
+    g = p.add_argument_group("optimizations", "faster, off unless --optimized")
+    for name, text in (
+        ("bf16", "run the backbone in bf16, as in training: about 6x faster"),
+        ("bf16-weights", "store its weights in bf16 (needs --bf16): less memory"),
+        ("compile", "torch.compile the backbone: slow start, faster on long runs"),
+        ("fixed-rope", "precompute the patch positions; makes --compile more exact"),
+        ("head-fp16", "run the heatmap head in fp16 instead of fp32"),
+        ("detector-fp16", "run the encoder of the person detector in fp16"),
+    ):
+        g.add_argument(f"--{name}", action=argparse.BooleanOptionalAction, help=text)
+    p.add_argument(
+        "--batch-size", type=int, help="pose batch size (default: 16; 8 if --optimized)"
+    )
     p.add_argument("--det-batch-size", type=int, default=16)
     p.add_argument("--workers", type=int, default=4, help="CPU threads for cropping")
     p.add_argument("--device", default="cuda:0")
@@ -664,6 +727,13 @@ def parse_args():
     p.add_argument("--shard-id", type=int, default=0, help="part to process, from 0")
     args = p.parse_args()
 
+    for name in OPTIMIZATIONS:
+        if getattr(args, name) is None:
+            setattr(args, name, args.optimized)
+    if args.batch_size is None:
+        args.batch_size = 8 if args.optimized else 16
+    if args.bf16_weights and not args.bf16:
+        p.error("--bf16-weights needs --bf16")
     if min(args.det_interval, args.batch_size, args.det_batch_size, args.workers) < 1:
         p.error("intervals, batch sizes and workers must be >= 1")
     if not 0 <= args.shard_id < args.num_shards:
@@ -723,6 +793,8 @@ def main():
     print(f"{len(videos)} videos: {len(todo)} to do, {skipped} already done")
 
     if todo:
+        active = [name for name in OPTIMIZATIONS if getattr(args, name)]
+        print(f"optimizations: {', '.join(active) or 'none'}; batch {args.batch_size}")
         config_name = "shutterstock_goliath_3po"
         config = (
             POSE_ROOT
@@ -734,11 +806,18 @@ def main():
             args.checkpoint,
             args.device,
             args.flip_test,
-            args.fp32,
+            args.bf16,
             args.batch_size if args.compile else 0,
+            args.fixed_rope,
+            args.head_fp16,
+            args.bf16_weights,
         )
         detector = PersonDetector(
-            args.detector, args.device, args.bbox_thr, args.nms_thr
+            args.detector,
+            args.device,
+            args.bbox_thr,
+            args.nms_thr,
+            args.detector_fp16,
         )
         if dataset is None:
             dataset = list_videos(args.input.parent)

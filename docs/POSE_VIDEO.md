@@ -15,7 +15,7 @@ python sapiens/pose/tools/extract_video_keypoints.py \
 
 # A directory, split in 8 jobs (one GPU each); --shard-id goes from 0 to 7
 python sapiens/pose/tools/extract_video_keypoints.py \
-    --input /data/videos --output-dir /out --model 1b --compile \
+    --input /data/videos --output-dir /out --model 1b --optimized \
     --num-shards 8 --shard-id 0
 ```
 
@@ -30,6 +30,26 @@ Run with `--help` for all options. Useful ones:
 | `--no-save-bbox` | omits the person box (it is computed either way) |
 | `--recursive` | also searches subdirectories |
 | `--overwrite` | redoes existing outputs; by default they are skipped, so jobs can be resumed |
+
+### Speed options
+
+All off by default: everything runs in fp32, as in `tools/vis/vis_pose.py`, which is very
+slow (`1b`: 1.3 frames/s on an H100, against 11.4 with `--optimized`). `--optimized` turns
+them all on and sets `--batch-size 8`; any of them can be excluded, e.g.
+`--optimized --no-detector-fp16`.
+
+| Option | Effect |
+|---|---|
+| `--bf16` | backbone in bf16, as in training: about 6x faster |
+| `--bf16-weights` | backbone weights stored in bf16 (needs `--bf16`): less memory, same result |
+| `--compile` | `torch.compile` on the backbone: up to a minute to start, then about 1.4x faster |
+| `--fixed-rope` | precomputes the patch positions; removes a small shift added by `--compile` |
+| `--head-fp16` | heatmap head in fp16 |
+| `--detector-fp16` | encoder of the person detector in fp16: detection 2x faster |
+
+With `1b`, `--optimized` moves the hand keypoints by a median of 0.08 px (640x480 videos)
+with respect to the default. The options used are stored in
+`meta["optimizations"]`; use the same ones for all the videos of a dataset.
 
 Two videos with the same name stop the run before anything is written: process each folder
 (e.g. each Sem-Lex split) with its own `--output-dir`. An existing `npz`/`json` that came from
