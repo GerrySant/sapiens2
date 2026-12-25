@@ -40,6 +40,8 @@ Open the script and adjust:
 
 Outputs (visualization images + per-image keypoint JSONs) are written to `$OUTPUT`.
 
+For videos, see [POSE_VIDEO.md](POSE_VIDEO.md).
+
 ## Resources
 
 - Demo: [facebook/sapiens2-pose](https://huggingface.co/spaces/facebook/sapiens2-pose)
