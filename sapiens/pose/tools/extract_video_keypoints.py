@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 import traceback
+import zipfile
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -243,6 +244,33 @@ def read_meta(path):
     return None
 
 
+def is_damaged(path):
+    """True for an output of this tool that a machine crash left unusable.
+
+    That is: empty, filled with zeros or truncated. Files that were not written by this
+    tool are never reported as damaged, so that they are not overwritten.
+    """
+    with open(path, "rb") as f:
+        head = f.read(16384)
+        f.seek(max(f.seek(0, os.SEEK_END) - 2, 0))
+        tail = f.read()
+    if not head.strip(b"\0"):
+        return True
+    suffix = Path(path).suffix
+    if suffix == ".npz":  # the zip index is at the end of the file
+        return head.startswith(b"PK") and not zipfile.is_zipfile(path)
+    if suffix == ".json":
+        return b', "frames": [' in head and tail != b"]}"
+    if suffix == ".npy" and head.startswith(b"\x93NUMPY"):
+        try:  # mmap checks the file size against the header
+            rows = np.load(path, mmap_mode="r")
+        except (ValueError, EOFError):
+            return True
+        # Column 1 is the fps, which is never 0
+        return rows.ndim == 2 and len(rows) > 0 and not rows[-1, 1:2].any()
+    return False
+
+
 def save_keypoints(out_dir, video_id, fmt, xy, scores, keep, meta, bbox=None):
     """xy [T,308,2] px, scores [T,308], keep [T,308] 0/1, bbox [T,4] px or None."""
     T = xy.shape[0]
@@ -298,7 +326,11 @@ def save_keypoints(out_dir, video_id, fmt, xy, scores, keep, meta, bbox=None):
             np.save(tmp, out)
         else:
             raise ValueError(f"unsupported format: {fmt}")
-        os.replace(tmp, path)  # never leave a half-written output
+        # Never leave a half-written output, not even if the machine crashes: without
+        # fsync, the rename can reach the disk before the data.
+        with open(tmp, "rb+") as f:
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
     return path
@@ -650,6 +682,9 @@ def process_video(path, args, detector, pose, pool, dataset_fps):
 def check_existing(path, video, args):
     """True if `path` is this video's finished output; error if it is another's."""
     if not path.exists() or args.overwrite:
+        return False
+    if is_damaged(path):
+        print(f"  WARNING {video.name}: damaged output, extracting it again", flush=True)
         return False
     meta = read_meta(path)
     if meta is not None:

@@ -54,6 +54,7 @@ with respect to the default. The options used are stored in
 Two videos with the same name stop the run before anything is written: process each folder
 (e.g. each Sem-Lex split) with its own `--output-dir`. An existing `npz`/`json` that came from
 another video or checkpoint is reported as an error; `npy` has no metadata to check this.
+Outputs left empty or truncated by a machine crash are detected and extracted again.
 
 ## Formats
 
